@@ -1672,6 +1672,31 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/notify/deliveries") return { deliveries: [], total: 0, page: 1, page_size: 50 };
   if (path === "/workspace/list") return D.workspaceList(q.get("path") ?? "");
   if (path === "/workspace/read") return D.workspaceRead(q.get("path") ?? "");
+  if (path === "/multy/status") {
+    return {
+      runner: {
+        socket: "~/.multy/runner.sock",
+        connected: true,
+        version: "0.1.0",
+        platform: "darwin",
+        drivers: ["local-workspace"],
+      },
+      gateway: { limit: 2, in_flight: 0, peak: 1 },
+      orchestrator: { enabled: true },
+    };
+  }
+  if (path === "/multy/resources") {
+    return {
+      resources: [
+        {
+          id: "/Users/demo/Projects/multy",
+          kind: "local-workspace",
+          metadata: { name: "multy", host: "demo-mac" },
+        },
+      ],
+    };
+  }
+  if (path === "/multy/orchestration") return { enabled: true };
 
   // ── stats ──
   if (path === "/stats") {

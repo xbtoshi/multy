@@ -343,6 +343,12 @@ export interface CoverageAssetRefs {
 }
 
 // ---- Workspace file manager (workDir) ----
+export interface MultyResource {
+  id: string;
+  kind: string;
+  metadata?: Record<string, string>;
+}
+
 export interface WorkspaceEntry {
   name: string;
   path: string; // workspace-relative, forward slashes

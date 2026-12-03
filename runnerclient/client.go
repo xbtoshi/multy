@@ -18,9 +18,12 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Autumn-27/artex/core"
 )
+
+const defaultCallTimeout = 15 * time.Second
 
 // Client is one connection to a runner.
 type Client struct {
@@ -28,6 +31,9 @@ type Client struct {
 	mu   sync.Mutex
 	seq  atomic.Uint64
 }
+
+// NewClient wraps an established connection (e.g. from net.DialTimeout).
+func NewClient(conn net.Conn) *Client { return &Client{conn: conn} }
 
 // DefaultSocket returns ~/.multy/runner.sock.
 func DefaultSocket() string {
@@ -77,10 +83,17 @@ type rpcError struct {
 func (e *rpcError) Error() string { return e.Code + ": " + e.Message }
 
 // call sends one request and waits for its response. The runner is
-// request/response per frame; concurrent callers are serialized.
+// request/response per frame; concurrent callers are serialized. A deadline is
+// always applied: ctx's deadline if set, otherwise defaultCallTimeout. This
+// prevents a wedged runner from blocking every caller forever.
 func (c *Client) call(ctx context.Context, method string, params any, auth *rpcAuth, out any) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(defaultCallTimeout)
+	}
+	_ = c.conn.SetDeadline(deadline)
 	id := fmt.Sprintf("%d", c.seq.Add(1))
 	var raw json.RawMessage
 	if params != nil {
@@ -98,9 +111,6 @@ func (c *Client) call(ctx context.Context, method string, params any, auth *rpcA
 	frame := make([]byte, 4+len(body))
 	binary.BigEndian.PutUint32(frame[:4], uint32(len(body)))
 	copy(frame[4:], body)
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = c.conn.SetWriteDeadline(deadline)
-	}
 	if _, err := c.conn.Write(frame); err != nil {
 		return err
 	}
@@ -154,6 +164,37 @@ type resourceList struct {
 func (c *Client) Resources(ctx context.Context) ([]core.Resource, error) {
 	var out resourceList
 	return out.Resources, c.call(ctx, "resource.list", nil, nil, &out)
+}
+
+// Capabilities asks the runner what operations a resource supports. This is
+// the authoritative source; the control plane should not hard-code it.
+func (c *Client) Capabilities(ctx context.Context, resource core.Resource) ([]core.Capability, error) {
+	var out struct {
+		Capabilities []struct {
+			Name       string   `json:"name"`
+			Operations []string `json:"operations"`
+			Risk       string   `json:"risk"`
+		} `json:"capabilities"`
+	}
+	if err := c.call(ctx, "resource.capabilities", map[string]any{"id": resource.ID}, nil, &out); err != nil {
+		return nil, err
+	}
+	caps := make([]core.Capability, 0, len(out.Capabilities))
+	for _, c := range out.Capabilities {
+		risk := core.RiskReadOnly
+		switch c.Risk {
+		case "mutating":
+			risk = core.RiskMutating
+		case "privileged":
+			risk = core.RiskPrivileged
+		}
+		caps = append(caps, core.Capability{
+			Name:       c.Name,
+			Operations: c.Operations,
+			Risk:       risk,
+		})
+	}
+	return caps, nil
 }
 
 // OpenSession opens a runner session and returns a core.Session bound to it.
@@ -238,7 +279,9 @@ func (s *session) Close(context.Context) error {
 	s.closed = true
 	params := map[string]any{"session_id": s.id}
 	auth := &rpcAuth{LeaseID: s.leaseID, Fence: s.fence}
-	return s.client.call(context.Background(), "session.close", params, auth, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.client.call(ctx, "session.close", params, auth, nil)
 }
 
 var _ core.Session = (*session)(nil)

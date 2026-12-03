@@ -1,7 +1,9 @@
 //! Unix-socket server for the runner protocol.
 //!
-//! One connection is one session. Frames are length-prefixed JSON. The server
-//! holds a Driver registry and a table of open sessions keyed by id.
+//! Frames are length-prefixed JSON. The server owns the Driver registry and
+//! the table of open sessions. Every session is bound to the lease/fence that
+//! opened it; mutating calls must present the same pair, so a control plane
+//! that lost its lease cannot keep driving a device.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -14,9 +16,16 @@ use crate::protocol::{
     decode_frame_len, encode_frame, Auth, Request, Response, RpcError, PROTOCOL_VERSION,
 };
 
+struct SessionEntry {
+    session: Box<dyn Session>,
+    lease_id: String,
+    fence: u64,
+    capability: String,
+}
+
 struct State {
     drivers: Drivers,
-    sessions: HashMap<String, Box<dyn Session>>,
+    sessions: HashMap<String, SessionEntry>,
     next_session: u64,
 }
 
@@ -26,6 +35,13 @@ pub fn serve(socket: &Path, drivers: Drivers) -> std::io::Result<()> {
     }
     let _ = std::fs::remove_file(socket);
     let listener = UnixListener::bind(socket)?;
+    // The socket is a local control channel. Restrict it to this user: any
+    // local process that can open it can drive devices.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
+    }
     let state = Arc::new(Mutex::new(State {
         drivers,
         sessions: HashMap::new(),
@@ -92,14 +108,16 @@ fn dispatch(state: &Arc<Mutex<State>>, req: Request) -> Response {
         );
     }
     let id = req.id.clone();
+    let auth = req.auth.clone();
     let result = match req.method.as_str() {
         "runner.info" => runner_info(state),
         "resource.list" => resource_list(state),
         "resource.get" => resource_get(state, &req.params),
-        "session.open" => session_open(state, &req.params, req.auth.as_ref()),
-        "session.invoke" => session_invoke(state, &req.params),
-        "session.observe" => session_observe(state, &req.params),
-        "session.close" => session_close(state, &req.params),
+        "resource.capabilities" => resource_capabilities(state, &req.params),
+        "session.open" => session_open(state, &req.params, auth.as_ref()),
+        "session.invoke" => session_invoke(state, &req.params, auth.as_ref()),
+        "session.observe" => session_observe(state, &req.params, auth.as_ref()),
+        "session.close" => session_close(state, &req.params, auth.as_ref()),
         other => Err(RpcError::unsupported(format!("method {other}"))),
     };
     match result {
@@ -146,16 +164,23 @@ fn resource_get(
 ) -> Result<serde_json::Value, RpcError> {
     let id = param_str(params, "id")?;
     let st = state.lock().unwrap();
-    for kind in st.drivers.kinds() {
-        if let Some(d) = st.drivers.for_kind(kind) {
-            for r in d.list()? {
-                if r.id == id {
-                    return Ok(serde_json::json!({ "resource": r }));
-                }
-            }
-        }
-    }
-    Err(RpcError::not_found(format!("resource {id}")))
+    let resource = find_resource(&st, &id)?;
+    Ok(serde_json::json!({ "resource": resource }))
+}
+
+fn resource_capabilities(
+    state: &Arc<Mutex<State>>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, RpcError> {
+    let id = param_str(params, "id")?;
+    let st = state.lock().unwrap();
+    let resource = find_resource(&st, &id)?;
+    let driver = st
+        .drivers
+        .for_kind(&resource.kind)
+        .ok_or_else(|| RpcError::not_found(format!("driver for {}", resource.kind)))?;
+    let caps = driver.capabilities(&resource)?;
+    Ok(serde_json::json!({ "capabilities": caps }))
 }
 
 fn session_open(
@@ -165,25 +190,53 @@ fn session_open(
 ) -> Result<serde_json::Value, RpcError> {
     let resource_id = param_str(params, "resource")?;
     let capability = param_str(params, "capability")?;
+    let auth = auth.ok_or_else(|| RpcError::new("permission_denied", "missing lease auth"))?;
+    if auth.lease_id.is_empty() {
+        return Err(RpcError::new("permission_denied", "empty lease id"));
+    }
     let mut st = state.lock().unwrap();
     let resource = find_resource(&st, &resource_id)?;
     let driver = st
         .drivers
         .for_kind(&resource.kind)
         .ok_or_else(|| RpcError::not_found(format!("driver for {}", resource.kind)))?;
-    let mut session = driver.open(&resource, &capability)?;
+    let caps = driver.capabilities(&resource)?;
+    if !caps.iter().any(|c| c.name == capability) {
+        return Err(RpcError::new(
+            "unsupported",
+            format!("capability {capability} not provided by {}", resource.kind),
+        ));
+    }
+    let session = driver.open(&resource, &capability)?;
     st.next_session += 1;
     let id = format!("s{}_{}", st.next_session, std::process::id());
-    // Replace the driver-assigned id with the runner-level session id.
-    let _ = &mut session;
-    st.sessions.insert(id.clone(), session);
-    let lease = auth.map(|a| a.lease_id.clone()).unwrap_or_default();
-    Ok(serde_json::json!({ "session_id": id, "lease_id": lease }))
+    st.sessions.insert(
+        id.clone(),
+        SessionEntry {
+            session,
+            lease_id: auth.lease_id.clone(),
+            fence: auth.fence,
+            capability,
+        },
+    );
+    Ok(serde_json::json!({ "session_id": id, "lease_id": auth.lease_id }))
+}
+
+fn authorize_session(entry: &SessionEntry, auth: Option<&Auth>) -> Result<(), RpcError> {
+    let auth = auth.ok_or_else(|| RpcError::new("permission_denied", "missing lease auth"))?;
+    if auth.lease_id != entry.lease_id {
+        return Err(RpcError::new("permission_denied", "lease mismatch"));
+    }
+    if auth.fence != entry.fence {
+        return Err(RpcError::new("stale_fence", "fencing token is stale"));
+    }
+    Ok(())
 }
 
 fn session_invoke(
     state: &Arc<Mutex<State>>,
     params: &serde_json::Value,
+    auth: Option<&Auth>,
 ) -> Result<serde_json::Value, RpcError> {
     let id = param_str(params, "session_id")?;
     let call: crate::protocol::Invocation = serde_json::from_value(
@@ -194,39 +247,77 @@ fn session_invoke(
     )
     .map_err(|e| RpcError::new("invalid", e.to_string()))?;
     let mut st = state.lock().unwrap();
-    let session = st
-        .sessions
+    // Split the borrow: drivers and sessions are independent fields, and the
+    // driver capability table must be consulted while the session is mutably
+    // borrowed for the eventual invoke.
+    let State { drivers, sessions, .. } = &mut *st;
+    let entry = sessions
         .get_mut(&id)
         .ok_or_else(|| RpcError::not_found(format!("session {id}")))?;
-    let res = session.invoke(call)?;
+    authorize_session(entry, auth)?;
+    if call.capability != entry.capability {
+        return Err(RpcError::new(
+            "permission_denied",
+            format!(
+                "session opened with capability {}, not {}",
+                entry.capability, call.capability
+            ),
+        ));
+    }
+    let caps = drivers
+        .for_kind(&entry.session.resource().kind)
+        .ok_or_else(|| RpcError::not_found("driver"))?
+        .capabilities(entry.session.resource())?;
+    let allowed = caps
+        .iter()
+        .find(|c| c.name == call.capability)
+        .map(|c| c.operations.iter().any(|op| op == &call.operation))
+        .unwrap_or(false);
+    if !allowed {
+        return Err(RpcError::new(
+            "unsupported",
+            format!(
+                "operation {} not in capability {}",
+                call.operation, call.capability
+            ),
+        ));
+    }
+    let res = entry.session.invoke(call)?;
     Ok(serde_json::to_value(res).unwrap())
 }
 
 fn session_observe(
     state: &Arc<Mutex<State>>,
     params: &serde_json::Value,
+    auth: Option<&Auth>,
 ) -> Result<serde_json::Value, RpcError> {
     let id = param_str(params, "session_id")?;
     let mut st = state.lock().unwrap();
-    let session = st
+    let entry = st
         .sessions
         .get_mut(&id)
         .ok_or_else(|| RpcError::not_found(format!("session {id}")))?;
-    let obs = session.observe()?;
+    authorize_session(entry, auth)?;
+    let obs = entry.session.observe()?;
     Ok(serde_json::to_value(obs).unwrap())
 }
 
 fn session_close(
     state: &Arc<Mutex<State>>,
     params: &serde_json::Value,
+    auth: Option<&Auth>,
 ) -> Result<serde_json::Value, RpcError> {
     let id = param_str(params, "session_id")?;
     let mut st = state.lock().unwrap();
-    let mut session = st
-        .sessions
-        .remove(&id)
-        .ok_or_else(|| RpcError::not_found(format!("session {id}")))?;
-    session.close()?;
+    {
+        let entry = st
+            .sessions
+            .get(&id)
+            .ok_or_else(|| RpcError::not_found(format!("session {id}")))?;
+        authorize_session(entry, auth)?;
+    }
+    let mut entry = st.sessions.remove(&id).unwrap();
+    entry.session.close()?;
     Ok(serde_json::json!({ "closed": id }))
 }
 
@@ -257,6 +348,7 @@ fn _assert_driver_object_safe(_: &dyn Driver) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Auth;
 
     fn spawn_server(root: std::path::PathBuf) -> std::path::PathBuf {
         let sock = std::env::temp_dir().join(format!(
@@ -272,7 +364,6 @@ mod tests {
         std::thread::spawn(move || {
             let _ = serve(&s, drivers);
         });
-        // wait for socket
         for _ in 0..100 {
             if sock.exists() {
                 break;
@@ -282,13 +373,19 @@ mod tests {
         sock
     }
 
-    fn call(stream: &mut UnixStream, id: &str, method: &str, params: serde_json::Value) -> Response {
+    fn call(
+        stream: &mut UnixStream,
+        id: &str,
+        method: &str,
+        params: serde_json::Value,
+        auth: Option<Auth>,
+    ) -> Response {
         let req = Request {
             v: PROTOCOL_VERSION,
             id: id.into(),
             method: method.into(),
             params,
-            auth: None,
+            auth,
         };
         let body = serde_json::to_vec(&req).unwrap();
         stream.write_all(&encode_frame(&body)).unwrap();
@@ -297,6 +394,35 @@ mod tests {
         let mut body = vec![0u8; decode_frame_len(header)];
         stream.read_exact(&mut body).unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    fn auth(lease: &str, fence: u64) -> Option<Auth> {
+        Some(Auth {
+            lease_id: lease.into(),
+            fence,
+        })
+    }
+
+    fn open_session(stream: &mut UnixStream, resource: &str) -> String {
+        let opened = call(
+            stream,
+            "open",
+            "session.open",
+            serde_json::json!({"resource": resource, "capability": "fs.read"}),
+            auth("lease_1", 1),
+        );
+        match opened {
+            Response::Ok { result, .. } => result["session_id"].as_str().unwrap().to_string(),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn resource_id(stream: &mut UnixStream) -> String {
+        let list = call(stream, "list", "resource.list", serde_json::json!({}), None);
+        match list {
+            Response::Ok { result, .. } => result["resources"][0]["id"].as_str().unwrap().to_string(),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
@@ -313,7 +439,7 @@ mod tests {
         let sock = spawn_server(root.clone());
         let mut stream = UnixStream::connect(&sock).unwrap();
 
-        let info = call(&mut stream, "1", "runner.info", serde_json::json!({}));
+        let info = call(&mut stream, "1", "runner.info", serde_json::json!({}), None);
         match info {
             Response::Ok { result, .. } => {
                 assert!(result["drivers"]
@@ -325,22 +451,8 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        let list = call(&mut stream, "2", "resource.list", serde_json::json!({}));
-        let resource_id = match list {
-            Response::Ok { result, .. } => result["resources"][0]["id"].as_str().unwrap().to_string(),
-            other => panic!("unexpected {other:?}"),
-        };
-
-        let opened = call(
-            &mut stream,
-            "3",
-            "session.open",
-            serde_json::json!({"resource": resource_id, "capability": "fs.read"}),
-        );
-        let sid = match opened {
-            Response::Ok { result, .. } => result["session_id"].as_str().unwrap().to_string(),
-            other => panic!("unexpected {other:?}"),
-        };
+        let resource_id = resource_id(&mut stream);
+        let sid = open_session(&mut stream, &resource_id);
 
         let read = call(
             &mut stream,
@@ -350,6 +462,7 @@ mod tests {
                 "session_id": sid,
                 "call": {"capability": "fs.read", "operation": "read", "input": {"path": "hello.txt"}}
             }),
+            auth("lease_1", 1),
         );
         match read {
             Response::Ok { result, .. } => {
@@ -363,8 +476,149 @@ mod tests {
             "5",
             "session.close",
             serde_json::json!({"session_id": sid}),
+            auth("lease_1", 1),
         );
         assert!(matches!(closed, Response::Ok { .. }));
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn session_calls_require_matching_lease_and_fence() {
+        let root = std::env::temp_dir().join(format!(
+            "multy-runner-auth-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("hello.txt"), "world").unwrap();
+        let sock = spawn_server(root);
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        let rid = resource_id(&mut stream);
+        let sid = open_session(&mut stream, &rid);
+
+        // no auth at all
+        let no_auth = call(
+            &mut stream,
+            "a",
+            "session.invoke",
+            serde_json::json!({
+                "session_id": sid,
+                "call": {"capability": "fs.read", "operation": "read", "input": {"path": "hello.txt"}}
+            }),
+            None,
+        );
+        assert!(matches!(no_auth, Response::Err { ref error, .. } if error.code == "permission_denied"));
+
+        // wrong lease
+        let wrong_lease = call(
+            &mut stream,
+            "b",
+            "session.invoke",
+            serde_json::json!({
+                "session_id": sid,
+                "call": {"capability": "fs.read", "operation": "read", "input": {"path": "hello.txt"}}
+            }),
+            auth("other_lease", 1),
+        );
+        assert!(matches!(wrong_lease, Response::Err { ref error, .. } if error.code == "permission_denied"));
+
+        // stale fence
+        let stale = call(
+            &mut stream,
+            "c",
+            "session.invoke",
+            serde_json::json!({
+                "session_id": sid,
+                "call": {"capability": "fs.read", "operation": "read", "input": {"path": "hello.txt"}}
+            }),
+            auth("lease_1", 2),
+        );
+        assert!(matches!(stale, Response::Err { ref error, .. } if error.code == "stale_fence"));
+
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn session_rejects_capability_escalation_and_unknown_ops() {
+        let root = std::env::temp_dir().join(format!(
+            "multy-runner-cap-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let sock = spawn_server(root);
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        let rid = resource_id(&mut stream);
+        let sid = open_session(&mut stream, &rid);
+
+        // session is fs.read; try to write
+        let escalate = call(
+            &mut stream,
+            "a",
+            "session.invoke",
+            serde_json::json!({
+                "session_id": sid,
+                "call": {"capability": "fs.write", "operation": "write", "input": {"path": "x", "content": "x"}}
+            }),
+            auth("lease_1", 1),
+        );
+        assert!(matches!(escalate, Response::Err { ref error, .. } if error.code == "permission_denied"));
+
+        // operation not in the capability
+        let bad_op = call(
+            &mut stream,
+            "b",
+            "session.invoke",
+            serde_json::json!({
+                "session_id": sid,
+                "call": {"capability": "fs.read", "operation": "run", "input": {"argv": ["true"]}}
+            }),
+            auth("lease_1", 1),
+        );
+        assert!(matches!(bad_op, Response::Err { ref error, .. } if error.code == "unsupported"));
+
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn resource_capabilities_lists_operations() {
+        let root = std::env::temp_dir().join(format!(
+            "multy-runner-caps-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let sock = spawn_server(root);
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        let rid = resource_id(&mut stream);
+
+        let caps = call(
+            &mut stream,
+            "c",
+            "resource.capabilities",
+            serde_json::json!({"id": rid}),
+            None,
+        );
+        match caps {
+            Response::Ok { result, .. } => {
+                let names: Vec<String> = result["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c["name"].as_str().unwrap().to_string())
+                    .collect();
+                assert!(names.contains(&"fs.read".to_string()));
+                assert!(names.contains(&"fs.write".to_string()));
+                assert!(names.contains(&"command.run".to_string()));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
         let _ = std::fs::remove_file(&sock);
     }
 }

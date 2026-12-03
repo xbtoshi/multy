@@ -72,6 +72,7 @@ import type {
   MCPTool,
   MissingSkill,
   ModelTokenStat,
+  MultyResource,
   NotificationChannel,
   NotificationDelivery,
   NotificationFilter,
@@ -299,6 +300,22 @@ export const api = {
       explicit_opt_out_tasks: number;
       observed_at: string;
     }>("/target-gate/posture", { signal }),
+
+  // ---- multy local-target runtime ----
+  multyStatus: () =>
+    get<{
+      runner: {
+        socket: string;
+        connected: boolean;
+        version?: string;
+        platform?: string;
+        drivers?: string[];
+        error?: string;
+      };
+      gateway: { limit: number; in_flight: number; peak: number };
+      orchestrator: { enabled: boolean };
+    }>("/multy/status"),
+  multyResources: () => get<{ resources: MultyResource[] }>("/multy/resources"),
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
