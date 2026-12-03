@@ -1,6 +1,6 @@
 # multy — Fork Plan & Architecture
 
-Status: design, pre-fork. Date: 2026-12-03.
+Status: scaffolding. Date: 2026-12-04.
 
 ## 1. What we are building
 
@@ -193,20 +193,35 @@ Steal ARTEX's discipline, re-key the content:
 
 **Milestone: one local static-analysis worker end-to-end.**
 
-1. Fork `BaaRai/ARTEX` on GitHub; clone into this repo (keep `AGENTS.md`).
-2. Headless core: planner + blackboard + llmpool + engine, Postgres in Compose.
-   `ARTEX_SANDBOX=off`, `-proxy ""`, no browser/traffic wiring.
-3. `git-workspace` plugin: repo resource, worktree-per-intent, path-scope
-   leases, baseline commit pinning.
-4. Spark provider profile (`openai` format, `BaseURL=http://<spark>/v1`) +
-   in-flight semaphore (`MAX_NUM_SEQS=2`), `workers=2`.
-5. New graph nodes: file-map (path/symbol/content-hash), test-run results;
+Completed:
+
+1. ~~Fork `BaaRai/ARTEX` on GitHub; clone into this repo (keep `AGENTS.md`).~~
+   -> `github.com/xbtoshi/multy`, upstream remote tracked.
+2. ~~`core/` — target-agnostic kernel: Resource, Capability, Policy, Lease
+   (exclusive/shared-read/capacity/measurement-isolated), Session, Router,
+   Verifier, FileSink (content-addressed evidence), MCP adapter, Registry.~~
+3. ~~`plugins/gitworkspace` — repo resource, worktree-per-mutating-session,
+   path-scope enforcement, traversal/absolute-path refusal, command runner.~~
+4. ~~`plugins/mockphone` — dummy second target, proving the seam.~~
+5. ~~`llmcap` — in-flight semaphore decorator for Spark's `MAX_NUM_SEQS=2`
+   (holds permits for full stream lifetime, ctx-aware, Complete covered).~~
+6. ~~Integration tests: two target kinds through one router, lease conflicts,
+   approval gate leaves no lease, fence/expiry.~~
+
+Remaining:
+
+7. Headless core wiring: planner + blackboard + llmpool + engine, Postgres in
+   Compose. `ARTEX_SANDBOX=off`, `-proxy ""`, no browser/traffic wiring.
+8. Wire `llmcap.New(provider, 2)` into `server/providerForProfile` so every
+   role on the Spark profile shares the cap.
+9. New graph nodes: file-map (path/symbol/content-hash), test-run results;
    persist `Planner.todos` (currently RAM-only, `agent/planner.go:53-60`).
-6. Local evidence artifacts + verifier role with `pass/fail/inconclusive`.
-7. Cyber Vault wired as HTTP MCP; one static-analysis custom tool (e.g.
-   semgrep/gosec) to prove the tool path.
-8. Run against a deliberately vulnerable test repo; report file:line findings
-   with verified evidence.
+10. Local evidence artifacts + verifier role with `pass/fail/inconclusive`
+    (wire `core.Verifier` into the engine's settlement path).
+11. Cyber Vault wired as HTTP MCP; one static-analysis custom tool (e.g.
+    semgrep/gosec) to prove the tool path.
+12. Run against a deliberately vulnerable test repo; report file:line findings
+    with verified evidence.
 
 **Explicitly out of v0.1:** device plugins, web UI rewrite (use API/headless),
 sandbox runner, fuzz harness, multi-task concurrency, Norma-level changes.
