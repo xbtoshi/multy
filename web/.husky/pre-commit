@@ -1,3 +1,4 @@
+cd "$(git rev-parse --show-toplevel)/web" || exit 1
 npm run generate:presets
 git add src/lib/preferences/theme.ts
 npm exec -- lint-staged
