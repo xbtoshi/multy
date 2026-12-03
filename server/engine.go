@@ -96,6 +96,10 @@ func retryableWorkerModelError(reason harness.TerminalReason, err error) bool {
 // (re)installed at runtime (LLM configured from the UI); the loops always run
 // but idle until an LLM is set.
 type Engine struct {
+	// orch is multy's optional local-target orchestrator. nil = stock ARTEX
+	// behavior (plain per-intent run dirs, no resource leases).
+	orch IntentOrchestrator
+
 	statefulGuardOnce sync.Once
 	statefulGuard     *intercept.StatefulTargetGuard
 	sandboxClient     SandboxClient
@@ -1455,6 +1459,14 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// Run budget (off by default): meter this run's calls; its effective budget is
 	// min(intent budget, task remaining above the wrap-up reserve).
 	workCtx, meter := e.budgetIntent(workCtx, t.ID)
+	// multy: optional local-target orchestration. When configured, the
+	// intent runs in an isolated, authorized workspace (e.g. a fresh git
+	// worktree) instead of the shared per-intent directory. The deferred
+	// finish releases that workspace on every exit path below, carrying
+	// the terminal state recorded just before settlement.
+	orchestrationVerdict := "stopped"
+	workCtx, finishOrchestration := e.beginIntentOrchestration(workCtx, t.ID, intent, name)
+	defer func() { finishOrchestration(orchestrationVerdict) }()
 	if intent.Origin == "seed" {
 		var seedOnce sync.Once
 		workCtx = agent.WithSeedWriteNotify(workCtx, func() {
@@ -1657,6 +1669,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	log.Printf("[worker %s] task %s intent #%d finished: %s (wrote back %s)", name, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
+	orchestrationVerdict = state
 	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
 	return true
 }

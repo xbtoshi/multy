@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 // OpenRequest asks the orchestrator to open an authorized session.
@@ -15,6 +16,8 @@ type OpenRequest struct {
 	Mode     ConstraintMode
 	Scope    string
 	Capacity int
+	// TTL bounds the lease. Zero means no expiry (the caller must close).
+	TTL time.Duration
 }
 
 // Router is the orchestrator entry point: policy → lease → plugin session.
@@ -67,6 +70,7 @@ func (rt *Router) Open(ctx context.Context, req OpenRequest) (Session, Lease, er
 		Mode:     mode,
 		Capacity: req.Capacity,
 		Scope:    req.Scope,
+		TTL:      req.TTL,
 	})
 	if err != nil {
 		return nil, Lease{}, err

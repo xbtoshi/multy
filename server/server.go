@@ -30,6 +30,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmcap"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
@@ -601,6 +602,8 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Unlock()
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, 0, profName)
+		// multy: shared in-flight cap (see providerForProfile).
+		prov = llmcap.WrapShared(prov)
 	}
 	s.cfgMu.Lock()
 	s.llmDirect = prov
@@ -740,6 +743,10 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, id, p.Name)
 	}
+	// multy: cap in-flight calls to a shared local gateway (vLLM
+	// MAX_NUM_SEQS). Wraps last so the cap covers every physical request
+	// this profile makes; no-op unless ARTEX_LLM_MAX_INFLIGHT is set.
+	prov = llmcap.WrapShared(prov)
 	s.provCacheMu.Lock()
 	if generation != s.provCacheGen {
 		s.provCacheMu.Unlock()

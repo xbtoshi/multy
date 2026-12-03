@@ -207,13 +207,33 @@ Completed:
    (holds permits for full stream lifetime, ctx-aware, Complete covered).~~
 6. ~~Integration tests: two target kinds through one router, lease conflicts,
    approval gate leaves no lease, fence/expiry.~~
+7. ~~Wire `llmcap.WrapShared` into both provider paths
+   (`providerForProfile`, `applyLLM`), env-gated by
+   `ARTEX_LLM_MAX_INFLIGHT`; one process-wide semaphore shared across
+   profiles.~~
+8. ~~Engine orchestrator seam: `IntentOrchestrator` hook in `runIntent`
+   (begin after claim, finish after settlement, workspace override via
+   `agent.WithWorkDir`), nil-safe.~~
+9. ~~`orchestrator/` composition package (assign/release/verify/gate/evidence).~~
+10. ~~Rust local runner (`runner/`, `docs/RUNNER-PROTOCOL.md`): protocol,
+    Unix-socket server, driver trait, local-workspace driver, session
+    lifecycle; Go `runnerclient` (client + core.Plugin adapter + e2e tests
+    over a real socket). Same WebUI; Go control plane; Rust runner.~~
 
 Remaining:
 
-7. Headless core wiring: planner + blackboard + llmpool + engine, Postgres in
-   Compose. `ARTEX_SANDBOX=off`, `-proxy ""`, no browser/traffic wiring.
-8. Wire `llmcap.New(provider, 2)` into `server/providerForProfile` so every
-   role on the Spark profile shares the cap.
+11. Headless core wiring: planner + blackboard + llmpool + engine, Postgres in
+    Compose. `ARTEX_SANDBOX=off`, `-proxy ""`, no browser/traffic wiring.
+12. New graph nodes: file-map (path/symbol/content-hash), test-run results;
+    persist `Planner.todos` (currently RAM-only, `agent/planner.go:53-60`).
+13. Wire `core.Verifier` into the engine settlement path (local evidence
+    artifacts + `pass/fail/inconclusive` gate).
+14. Cyber Vault wired as HTTP MCP; one static-analysis custom tool (e.g.
+    semgrep/gosec) to prove the tool path.
+15. Run against a deliberately vulnerable test repo; report file:line findings
+    with verified evidence.
+16. macOS runner driver (Accessibility/UI automation), Android/ADB driver —
+    after the control-plane loop works end-to-end.
 9. New graph nodes: file-map (path/symbol/content-hash), test-run results;
    persist `Planner.todos` (currently RAM-only, `agent/planner.go:53-60`).
 10. Local evidence artifacts + verifier role with `pass/fail/inconclusive`

@@ -14,73 +14,41 @@ package llmcap
 import (
 	"context"
 	"iter"
-	"sync/atomic"
 
 	"github.com/Autumn-27/norma/llm"
 )
 
-// Provider is an llm.Provider that limits concurrent in-flight calls.
+// Provider is an llm.Provider that limits concurrent in-flight calls through
+// a Limiter. A Limiter may be shared by several Providers so that all profiles
+// pointing at one gateway draw from the same slot budget.
 type Provider struct {
-	inner llm.Provider
-	sem   chan struct{}
-	// inFlight and peak are exposed for tests and telemetry.
-	inFlight atomic.Int64
-	peak     atomic.Int64
+	inner   llm.Provider
+	limiter *Limiter
 }
 
-// New wraps inner with a cap of max concurrent calls. max <= 0 means
-// unlimited (the wrapper becomes a pass-through). The caller retains
-// ownership of inner.
+// New wraps inner with a private limiter capped at max concurrent calls.
+// max <= 0 means unlimited (the wrapper becomes a pass-through). The caller
+// retains ownership of inner.
 func New(inner llm.Provider, max int) *Provider {
-	if max < 0 {
-		max = 0
-	}
-	return &Provider{inner: inner, sem: make(chan struct{}, max)}
+	return &Provider{inner: inner, limiter: NewLimiter(max)}
 }
 
 // InFlight reports the current number of held permits.
-func (p *Provider) InFlight() int { return int(p.inFlight.Load()) }
+func (p *Provider) InFlight() int { return p.limiter.InFlight() }
 
 // Peak reports the high-water mark of simultaneous in-flight calls.
-func (p *Provider) Peak() int { return int(p.peak.Load()) }
-
-func (p *Provider) acquire(ctx context.Context) error {
-	if cap(p.sem) == 0 {
-		return nil
-	}
-	select {
-	case p.sem <- struct{}{}:
-		n := p.inFlight.Add(1)
-		for {
-			old := p.peak.Load()
-			if n <= old || p.peak.CompareAndSwap(old, n) {
-				break
-			}
-		}
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (p *Provider) release() {
-	if cap(p.sem) == 0 {
-		return
-	}
-	<-p.sem
-	p.inFlight.Add(-1)
-}
+func (p *Provider) Peak() int { return p.limiter.Peak() }
 
 // Stream holds a permit for the entire lifetime of the returned iterator.
 // The permit is released when the caller stops consuming (yield returns
 // false), when the stream terminates, or when ctx is cancelled.
 func (p *Provider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
-		if err := p.acquire(ctx); err != nil {
+		if err := p.limiter.acquire(ctx); err != nil {
 			yield(llm.StreamEvent{}, err)
 			return
 		}
-		defer p.release()
+		defer p.limiter.release()
 		for ev, err := range p.inner.Stream(ctx, req) {
 			if !yield(ev, err) {
 				return
@@ -94,10 +62,10 @@ func (p *Provider) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 
 // Complete holds a permit for the whole request.
 func (p *Provider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	if err := p.acquire(ctx); err != nil {
+	if err := p.limiter.acquire(ctx); err != nil {
 		return llm.Message{}, "", llm.Usage{}, err
 	}
-	defer p.release()
+	defer p.limiter.release()
 	return p.inner.Complete(ctx, req)
 }
 
