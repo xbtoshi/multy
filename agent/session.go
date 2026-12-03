@@ -4,7 +4,26 @@ import (
 	"fmt"
 
 	"github.com/Autumn-27/norma/agentcore"
+	actool "github.com/Autumn-27/norma/tool"
 )
+
+// newSession builds every Norma session ARTEX runs. Norma's background-task
+// tools (Monitor, TaskOutput, TaskStop, TaskList) start commands in the panel
+// process, outside the sandbox that Bash goes through, so no session gets them
+// while the sandbox is required. With the sandbox off, Bash itself runs in the
+// panel and needs the task manager behind those tools: it backgrounds long
+// commands, and the pause kill switch ends a command's whole process group.
+// A nil tool list makes Norma install its own unconfined file and shell tools,
+// so nil becomes an empty list.
+func newSession(opts agentcore.Options) *agentcore.Session {
+	if SandboxRequired() {
+		opts.DisableBackgroundTasks = true
+	}
+	if opts.Tools == nil {
+		opts.Tools = []actool.CoreTool{}
+	}
+	return agentcore.NewSession(opts)
+}
 
 // resumeSession reloads the persisted conversation of session id into s. Norma's
 // transcript.Store.Load treats a missing file as a fresh session (no records, no
